@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Versions and GitHub releases for a project that uses Changesets.
+// Versions and GitHub releases for a project that uses Changesets, or only their files.
 //
 //   release-tools version            `changeset version`, then `sync`
-//   release-tools sync [--check]     copy the version from package.json to the other files that hold it
+//   release-tools check              are the changesets well formed, and the versions in step?
+//   release-tools sync [--check]     copy the version to the other files that hold it
 //   release-tools plan               which versions still need a release (for GitHub Actions)
 //   release-tools notes <version>    that version's section of CHANGELOG.md
 //   release-tools publish [--tag T] [file...]
@@ -21,20 +22,34 @@
 //
 // With npm workspaces, each package has its own version, changelog and settings, and its releases
 // are tagged name@1.2.3. Without, there is one package, tagged v1.2.3. Only Node is needed.
+//
+// A project that has no use for a package.json has a release.json instead, with the name, the version
+// and the same settings side by side:
+//
+//   { "name": "my-mod", "version": "1.2.3", "title": "My Mod", "versionIn": [] }
+//
+// `version` then reads .changeset/*.md itself, by the rules of Changesets, and nothing is installed.
 
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 class Problem extends Error {}
 
 const root = process.cwd();
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 
+/** Whether release.json holds the version. A package.json goes first. */
+const standalone = () => !existsSync(join(root, "package.json")) && existsSync(join(root, "release.json"));
+
 /** The packages that have a version: the workspaces, or the one in the current folder. */
 function packages() {
+  if (standalone()) {
+    const { name, version, ...releaseTools } = readJson(join(root, "release.json"));
+    return [{ dir: "", tag: `v${version}`, ...describe({ name, version, releaseTools }) }];
+  }
   const main = readJson(join(root, "package.json"));
   if (!main.workspaces) return [{ dir: "", tag: `v${main.version}`, ...describe(main) }];
   const dirs = main.workspaces.flatMap((entry) => {
@@ -92,7 +107,10 @@ function sync(check) {
       if (!check) writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
     }
   }
-  if (check && stale.length) throw new Problem(`The versions are not in step with package.json:\n  ${stale.join("\n  ")}\nRun \`npm run release-tools -- sync\`.`);
+  if (check && stale.length) {
+    const [source, how] = standalone() ? ["release.json", "Change them back"] : ["package.json", "Run `npm run release-tools -- sync`"];
+    throw new Problem(`The versions are not in step with ${source}:\n  ${stale.join("\n  ")}\n${how}.`);
+  }
   console.log(stale.length ? `Updated: ${stale.join("; ")}` : "The versions are in step.");
 }
 
@@ -178,7 +196,81 @@ function publish(args) {
   }
 }
 
+const STEPS = ["patch", "minor", "major"];
+
+/** The waiting changesets, by file name: { path, step, text }. The step is null in an empty one. */
+function changesets(name) {
+  const folder = join(root, ".changeset");
+  if (!existsSync(folder)) return [];
+  const files = readdirSync(folder).filter((file) => /\.md$/i.test(file) && !/^readme\.md$/i.test(file)).sort();
+  return files.map((file) => {
+    const wrong = (why) => new Problem(`.changeset/${file} ${why}`);
+    const content = readFileSync(join(folder, file), "utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+    const parts = content.match(/^\s*---[ \t]*\n(?:([^]*?)\n)??---[ \t]*(?:\n([^]*))?$/);
+    if (!parts) throw wrong("does not start with a part between two --- lines");
+    let step = null;
+    for (const line of (parts[1] ?? "").split("\n")) {
+      if (!line.trim() || line.trim() === "{}") continue;
+      const entry = line.match(/^\s*(["']?)([^"':]+)\1\s*:\s*(["']?)(\w+)\3\s*$/);
+      if (!entry) throw wrong(`has a line that is not like "${name}": minor, but: ${line}`);
+      if (entry[2].trim() !== name) throw wrong(`is about "${entry[2].trim()}", and there is only "${name}"`);
+      if (!STEPS.includes(entry[4])) throw wrong(`has the step "${entry[4]}", not patch, minor or major`);
+      if (step) throw wrong(`names "${name}" twice`);
+      step = entry[4];
+    }
+    const text = (parts[2] ?? "").trim();
+    if (step && !text) throw wrong("does not say what changed");
+    return { path: join(folder, file), step, text };
+  });
+}
+
+/** What `changeset version` does, for the one package of a release.json. */
+function useChangesets() {
+  const [{ name, version: current }] = packages();
+  const waiting = changesets(name);
+  const step = STEPS.findLast((one) => waiting.some((change) => change.step === one));
+  if (step) {
+    if (current.includes("-")) throw new Problem(`${current} is a pre-release: set the next version by hand`);
+    const [major, minor, patch] = current.split(".").map(Number);
+    const next = { major: `${major + 1}.0.0`, minor: `${major}.${minor + 1}.0`, patch: `${major}.${minor}.${patch + 1}` }[step];
+    const parts = STEPS.toReversed().flatMap((one) => {
+      const items = waiting.filter((change) => change.step === one).map(({ text }) => `- ${text.replace(/\n(?=.)/g, "\n  ")}`);
+      return items.length ? [`### ${one[0].toUpperCase()}${one.slice(1)} Changes`, ...items] : [];
+    });
+
+    // The newest version goes above the others, below whatever the file starts with.
+    const path = join(root, "CHANGELOG.md");
+    const old = existsSync(path) ? readFileSync(path, "utf8") : `# ${name}\n`;
+    const eol = old.includes("\r\n") ? "\r\n" : "\n";
+    const first = old.search(/^## /m);
+    const [head, tail] = first === -1 ? [old, ""] : [old.slice(0, first), old.slice(first)];
+    const added = [`## ${next}`, ...parts].join("\n\n").replace(/\n/g, eol);
+    writeFileSync(path, [head.trimEnd(), added, tail.trimEnd()].filter(Boolean).join(eol + eol) + eol);
+
+    // Only the version changes, whatever the layout of the file.
+    const manifest = join(root, "release.json");
+    writeFileSync(manifest, readFileSync(manifest, "utf8").replace(/("version"\s*:\s*")[^"]*"/, (_, before) => `${before}${next}"`));
+    console.log(`${name}: ${current} -> ${next}`);
+  }
+  for (const { path } of waiting) {
+    rmSync(path);
+    console.log(`Used up .changeset/${basename(path)}`);
+  }
+}
+
+function check() {
+  if (!standalone()) throw new Problem("`check` is for a project with a release.json");
+  const waiting = changesets(packages()[0].name);
+  console.log(`${waiting.length} changesets are waiting.`);
+  sync(true);
+}
+
 function version() {
+  if (standalone()) {
+    useChangesets();
+    sync(false);
+    return;
+  }
   const cli = createRequire(join(root, "package.json")).resolve("@changesets/cli/package.json");
   const bin = readJson(cli).bin;
   const entry = join(cli, "..", typeof bin === "string" ? bin : bin.changeset);
@@ -190,6 +282,7 @@ function version() {
 const [command, ...args] = process.argv.slice(2);
 try {
   if (command === "version") version();
+  else if (command === "check") check();
   else if (command === "sync") sync(args.includes("--check"));
   else if (command === "plan") plan();
   else if (command === "publish") publish(args);
@@ -197,7 +290,7 @@ try {
     const found = packages().map(({ dir }) => section(dir, args[0])).find((text) => text !== null);
     if (found === undefined) throw new Problem(`CHANGELOG.md has no section for ${args[0]}`);
     console.log(found);
-  } else throw new Problem("usage: release-tools version | sync [--check] | plan | notes <version> | publish [--tag <tag>] [file...]");
+  } else throw new Problem("usage: release-tools version | check | sync [--check] | plan | notes <version> | publish [--tag <tag>] [file...]");
 } catch (error) {
   if (!(error instanceof Problem)) throw error;
   console.error(error.message);
