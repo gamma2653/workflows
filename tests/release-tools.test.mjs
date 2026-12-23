@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -166,4 +166,76 @@ test("with workspaces each package has its own version, changelog and release", 
   assert.equal(p.run("publish").status, 0);
   const made = p.calls().filter((call) => call[2] === "create");
   assert.deepEqual(made.map((call) => call[3]), ["a@1.0.1"]);
+});
+
+const mod = (more = {}) => json({ name: "my-mod", version: "0.3.4", title: "My Mod", versionIn: [{ file: "v.lua", text: 'Config.version = "{version}"' }], ...more });
+const change = (step, text) => `---\n"my-mod": ${step}\n---\n\n${text}\n`;
+const standalone = (more = {}) => ({ "release.json": mod(), "v.lua": 'Config.version = "0.3.4"\n', ".changeset/README.md": "# How to\n", ...more });
+
+test("without a package.json, version uses up the changesets by itself", (t) => {
+  const p = project(t, standalone({
+    "CHANGELOG.md": "# My Mod\n\nWhat changed.\n\n## 0.3.4\n\n- Old.\n",
+    ".changeset/b.md": change("patch", "Mended."),
+    ".changeset/a.md": change("minor", "New site:\n\n- it scrolls\n- it is smaller").replaceAll("\n", "\r\n"),
+    ".changeset/c.md": "---\n---\n",
+  }));
+  assert.equal(p.run("check").status, 0);
+  const result = p.run("version");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(p.read("release.json"), mod({ version: "0.4.0" }));
+  assert.equal(p.read("v.lua"), 'Config.version = "0.4.0"\n');
+  assert.equal(
+    p.read("CHANGELOG.md"),
+    "# My Mod\n\nWhat changed.\n\n## 0.4.0\n\n### Minor Changes\n\n- New site:\n\n  - it scrolls\n  - it is smaller\n\n### Patch Changes\n\n- Mended.\n\n## 0.3.4\n\n- Old.\n",
+  );
+  assert.deepEqual(readdirSync(join(p.root, ".changeset")), ["README.md"]);
+  assert.equal(p.run("publish", "--tag", "v0.4.0", "a.zip").status, 0);
+  const [, , , tag, file, , title] = p.calls().at(-1);
+  assert.deepEqual([tag, file, title], ["v0.4.0", "a.zip", "My Mod 0.4.0"]);
+
+  // Nothing is waiting any more, so nothing changes.
+  const before = p.read("CHANGELOG.md");
+  assert.equal(p.run("version").status, 0);
+  assert.equal(p.read("CHANGELOG.md"), before);
+});
+
+// The same changesets, by both ways: the version has to be the same.
+for (const [from, step, to] of [["0.3.4", "patch", "0.3.5"], ["0.3.4", "minor", "0.4.0"], ["0.3.4", "major", "1.0.0"], ["1.2.3", "major", "2.0.0"]]) {
+  test(`${from} and a ${step} change make ${to}, as with Changesets`, (t) => {
+    const p = project(t, { "release.json": json({ name: "my-mod", version: from }), ".changeset/a.md": change(step, "A.") });
+    assert.equal(p.run("version").status, 0);
+    assert.equal(JSON.parse(p.read("release.json")).version, to);
+    const q = project(t, { "package.json": json({ name: "my-mod", version: from, private: true }), ".changeset/config.json": CONFIG, ".changeset/a.md": change(step, "A.") });
+    link(q);
+    assert.equal(q.run("version").status, 0);
+    assert.equal(JSON.parse(q.read("package.json")).version, to);
+    assert.match(p.read("CHANGELOG.md"), new RegExp(`^# my-mod\n\n## ${to}\n\n### \\w+ Changes\n\n- A\\.\n$`));
+    assert.equal(p.run("notes", to).stdout, q.run("notes", to).stdout);
+  });
+}
+
+test("a changeset that is wrong is named, and nothing is touched", (t) => {
+  for (const [text, why] of [
+    ["A new thing.\n", /a\.md does not start with/],
+    ['---\n"other": minor\n---\n\nA.\n', /a\.md is about "other"/],
+    [change("huge", "A."), /a\.md has the step "huge"/],
+    [change("minor", ""), /a\.md does not say what changed/],
+    ["---\nminor\n---\n\nA.\n", /a\.md has a line that is not like/],
+  ]) {
+    const p = project(t, standalone({ ".changeset/a.md": text, ".changeset/b.md": change("patch", "B.") }));
+    for (const command of ["check", "version"]) {
+      const result = p.run(command);
+      assert.equal(result.status, 1, text);
+      assert.match(result.stderr, why);
+    }
+    assert.equal(p.read("release.json"), mod());
+    assert.ok(readdirSync(join(p.root, ".changeset")).includes("b.md"));
+  }
+});
+
+test("check finds a version that is out of step", (t) => {
+  const p = project(t, standalone({ "v.lua": 'Config.version = "0.3.3"\n' }));
+  const result = p.run("check");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /not in step with release\.json:\n {2}v\.lua has 0\.3\.3, not 0\.3\.4/);
 });

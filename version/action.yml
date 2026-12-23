@@ -1,0 +1,92 @@
+name: Version
+description: For a project with a release.json. Opens or updates the version pull request while changesets are waiting, and otherwise says whether the version needs a release. Needs a checkout, and contents and pull-requests write.
+inputs:
+  pr-title:
+    description: The title of the version pull request and of its commit
+    default: Version packages
+  local-ci:
+    description: Release only a commit that scripts/ci.ps1 signed. Any other value than "true" leaves CI to the caller.
+    default: "true"
+outputs:
+  release:
+    description: '"true" when the version needs a release'
+    value: ${{ steps.plan.outputs.release }}
+  version:
+    description: That version
+    value: ${{ steps.plan.outputs.version }}
+  tag:
+    description: Its tag
+    value: ${{ steps.plan.outputs.tag }}
+runs:
+  using: composite
+  steps:
+    - name: Open or update the version pull request
+      id: pr
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TITLE: ${{ inputs.pr-title }}
+        BASE: ${{ github.ref_name }}
+        TOOLS: ${{ github.action_path }}/../bin/release-tools.mjs
+      run: |
+        node "$TOOLS" check
+        node "$TOOLS" version
+        if [ -z "$(git status --porcelain)" ]; then
+          echo "waiting=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "waiting=true" >> "$GITHUB_OUTPUT"
+
+        version="$(node -p 'JSON.parse(fs.readFileSync("release.json", "utf8")).version')"
+        body="$(mktemp)"
+        {
+          echo "Merging this releases the version below. It is made again from the files in \`.changeset\` with every push to \`$BASE\`, so change those and not this."
+          echo
+          echo "## $version"
+          echo
+          node "$TOOLS" notes "$version" || echo "Nothing in it needs a release."
+        } > "$body"
+
+        branch="changeset-release/$BASE"
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git switch --quiet --force-create "$branch"
+        git add --all
+        git commit --quiet --message "$TITLE"
+        git push --quiet --force origin "HEAD:refs/heads/$branch"
+
+        number="$(gh pr list --head "$branch" --base "$BASE" --state open --json number --jq '.[0].number // empty')"
+        if [ -n "$number" ]; then
+          gh pr edit "$number" --title "$TITLE" --body-file "$body"
+        else
+          gh pr create --head "$branch" --base "$BASE" --title "$TITLE" --body-file "$body"
+        fi
+
+    - name: Check that the commit passed CI
+      id: ci
+      if: steps.pr.outputs.waiting == 'false'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        LOCAL_CI: ${{ inputs.local-ci }}
+      run: |
+        if [ "$LOCAL_CI" != true ]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        tree="$(git rev-parse 'HEAD^{tree}')"
+        status="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/status" --jq '[.statuses[] | select(.context == "local-ci")][0].state // "none"')"
+        if git log -1 --format=%B | tr -d '\r' | grep -x "CI-Passed: $tree" > /dev/null || [ "$status" = success ]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::This commit is not signed as having passed CI, so nothing is released. Run scripts/ci.ps1 on the default branch and push."
+        fi
+
+    - name: Decide whether to release
+      id: plan
+      if: steps.ci.outputs.passed == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TOOLS: ${{ github.action_path }}/../bin/release-tools.mjs
+      run: node "$TOOLS" plan

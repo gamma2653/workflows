@@ -1,0 +1,9 @@
+name: Check the changesets
+description: For a project with a release.json. Fails when a file in .changeset is not well formed, or a version is out of step. Needs a checkout.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TOOLS: ${{ github.action_path }}/../bin/release-tools.mjs
+      run: node "$TOOLS" check
