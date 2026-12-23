@@ -1,0 +1,43 @@
+{
+  "jobs": [
+    {
+      "name": "node",
+      "on": "linux",
+      "image": "node:24",
+      "run": [
+        "npm ci --ignore-scripts",
+        "npm run release-tools -- sync --check",
+        "npm test"
+      ],
+      "timeoutMinutes": 10
+    },
+    {
+      "name": "node-windows",
+      "on": "windows",
+      "run": [
+        "npm ci --ignore-scripts",
+        "npm test"
+      ],
+      "timeoutMinutes": 10
+    },
+    {
+      "name": "actions",
+      "on": "linux",
+      "image": "python:3.13",
+      "run": [
+        "pip install --quiet actionlint-py shellcheck-py",
+        "actionlint -color"
+      ],
+      "timeoutMinutes": 10
+    },
+    {
+      "name": "pester",
+      "on": "windows",
+      "run": [
+        "Import-Module Pester -MinimumVersion 5.0",
+        "Invoke-Pester ./tests -CI"
+      ],
+      "timeoutMinutes": 10
+    }
+  ]
+}

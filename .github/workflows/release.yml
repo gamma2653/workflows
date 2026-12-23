@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  status:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: read
+    uses: ./.github/workflows/changesets.yml
+    with:
+      pr-title: Version release-tools
+
+  release:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Pack release-tools
+        run: npm pack
+      - uses: ./publish
+        with:
+          tag: ${{ needs.version.outputs.tag }}
+          files: release-tools-*.tgz
+      # The other repositories use the workflow and the action at v1.
+      - name: Move the major version's tag
+        run: |
+          git tag --force "v${VERSION%%.*}"
+          git push --force origin "refs/tags/v${VERSION%%.*}"

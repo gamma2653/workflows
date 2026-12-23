@@ -1,0 +1,28 @@
+name: Publish a release
+description: Makes the GitHub release of a version, with its notes from CHANGELOG.md and files attached. Needs a checkout and contents write.
+inputs:
+  tag:
+    description: The tag, as the changesets workflow gives it
+    required: true
+  files:
+    description: The files to attach, one path or glob a line
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ inputs.tag }}
+        FILES: ${{ inputs.files }}
+        TOOLS: ${{ github.action_path }}/../bin/release-tools.mjs
+      run: |
+        shopt -s failglob
+        files=()
+        while IFS= read -r line; do
+          line="${line%$'\r'}"
+          [ -z "$line" ] && continue
+          IFS= matched=($line)
+          files+=("${matched[@]}")
+        done <<< "$FILES"
+        node "$TOOLS" publish --tag "$TAG" "${files[@]}"

@@ -1,0 +1,97 @@
+name: Changesets
+
+# For other repositories to call (see README.md). On every push to main it
+#   - opens or updates the version pull request while changesets are waiting;
+#   - otherwise says whether the version on main still needs a release. That
+#     takes a commit that passed CI: signed in its message by scripts/ci.ps1, or
+#     with a "local-ci" commit status, which may come after the push.
+on:
+  workflow_call:
+    inputs:
+      pr-title:
+        description: The title of the version pull request and of its commit
+        type: string
+        default: Version packages
+      publish:
+        description: Make the release here. Leave it off to build files for it in a job of your own.
+        type: boolean
+        default: false
+    outputs:
+      release:
+        description: '"true" when a version needs a release (or just got one, with publish)'
+        value: ${{ jobs.version.outputs.release }}
+      version:
+        description: That version
+        value: ${{ jobs.version.outputs.version }}
+      tag:
+        description: Its tag
+        value: ${{ jobs.version.outputs.tag }}
+
+permissions: {}
+
+jobs:
+  version:
+    name: Version pull request
+    if: >-
+      github.ref_name == github.event.repository.default_branch &&
+      (github.event_name != 'status' ||
+      (github.event.context == 'local-ci' && github.event.state == 'success' && github.event.sha == github.sha))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Changesets looks up the commit that added each changeset.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install the release tools
+        run: npm ci --ignore-scripts
+
+      - name: Check that the versions are in step
+        run: npm run --silent release-tools -- sync --check
+
+      - name: Open or update the version pull request
+        id: changesets
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          version-script: npm run release-tools -- version
+          commit-message: ${{ inputs.pr-title }}
+          pr-title: ${{ inputs.pr-title }}
+          create-github-releases: false
+          push-git-tags: false
+
+      - name: Check that the commit passed CI
+        id: ci
+        if: steps.changesets.outputs.has-changesets == 'false'
+        run: |
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          status="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/status" --jq '[.statuses[] | select(.context == "local-ci")][0].state // "none"')"
+          if git log -1 --format=%B | tr -d '\r' | grep -x "CI-Passed: $tree" > /dev/null || [ "$status" = success ]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::This commit is not signed as having passed CI, so nothing is released. Run scripts/ci.ps1 on the default branch and push."
+          fi
+
+      - name: Decide whether to release
+        id: plan
+        if: steps.ci.outputs.passed == 'true'
+        run: npm run --silent release-tools -- plan
+
+      - name: Publish
+        if: inputs.publish && steps.plan.outputs.release == 'true'
+        run: npm run --silent release-tools -- publish
