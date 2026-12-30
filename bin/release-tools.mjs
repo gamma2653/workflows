@@ -8,6 +8,13 @@
 //   release-tools notes <version>    that version's section of CHANGELOG.md
 //   release-tools publish [--tag T] [file...]
 //                                    make the release T, or every one that `plan` names
+//   release-tools dev-plan           the version and tag of the next development build (for GitHub Actions)
+//   release-tools dev --tag T [--keep N] [--notes FILE] [file...]
+//                                    make the development build T, and delete all but the newest N (10)
+//
+// A development build is a pre-release of what is on the default branch, numbered within the version it
+// is on the way to: v1.3.0-dev.1, v1.3.0-dev.2. That version is what the waiting changesets would make, or
+// the next patch when none wait. For one package only, not for workspaces.
 //
 // It works in the current folder. The settings are in package.json, all optional:
 //
@@ -68,7 +75,7 @@ function packages() {
 function describe({ name, version, releaseTools = {} }) {
   if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version ?? "")) throw new Problem(`${name} has no usable version: ${version}`);
   const { title = name, draft = false, prereleaseBelow1 = false, versionIn = [] } = releaseTools;
-  return { name, version, title: `${title} ${version}`, draft, prerelease: version.includes("-") || (prereleaseBelow1 && version.startsWith("0.")), versionIn };
+  return { name, version, label: title, title: `${title} ${version}`, draft, prerelease: version.includes("-") || (prereleaseBelow1 && version.startsWith("0.")), versionIn };
 }
 
 /** Finds the first line that starts with `text`, where {version} stands for any version. */
@@ -224,6 +231,97 @@ function changesets(name) {
   });
 }
 
+function raise(current, step) {
+  const [major, minor, patch] = current.split(".").map(Number);
+  return { major: `${major + 1}.0.0`, minor: `${major}.${minor + 1}.0`, patch: `${major}.${minor}.${patch + 1}` }[step];
+}
+
+const DEV_TAG = /^v(\d+\.\d+\.\d+)-dev\.(\d+)$/;
+
+/** The one package, the changesets that wait for it, and the version it is on the way to. */
+function ahead() {
+  const all = packages();
+  if (all.length !== 1 || all[0].dir) throw new Problem("Development builds are for one package, not for workspaces");
+  const [one] = all;
+  if (one.version.includes("-")) throw new Problem(`${one.version} is a pre-release: development builds start from a plain version`);
+  const waiting = changesets(one.name);
+  const step = STEPS.findLast((name) => waiting.some((change) => change.step === name));
+  return { one, waiting, step, next: raise(one.version, step ?? "patch") };
+}
+
+function devPlan() {
+  const { one, step, next } = ahead();
+  // The commit that raised the version is that version, about to be released: not a build on the way to the next.
+  const build = Boolean(step) || section(one.dir, one.version) === null || isReleased(one.tag);
+  let number = 0;
+  if (build) {
+    const tags = run("git", ["ls-remote", "--tags", "origin", `refs/tags/v${next}-dev.*`]);
+    if (tags.status !== 0) throw new Problem(`Could not look for the development builds of ${next}: ${tags.stderr.trim()}`);
+    const taken = [...tags.stdout.matchAll(/refs\/tags\/v[\d.]+-dev\.(\d+)\s*$/gm)].map((found) => Number(found[1]));
+    number = Math.max(0, ...taken) + 1;
+  }
+  const version = build ? `${next}-dev.${number}` : "";
+  const lines = [`build=${build}`, `version=${version}`, `tag=${build ? `v${version}` : ""}`];
+  console.log(lines.join("\n"));
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join("\n")}\n`);
+}
+
+function dev(args) {
+  const files = [...args];
+  const options = { "--tag": null, "--keep": "10", "--notes": null };
+  while (files[0] in options) {
+    const [name, value] = files.splice(0, 2);
+    if (value === undefined) throw new Problem(`${name} needs a value`);
+    options[name] = value;
+  }
+  const tag = options["--tag"] ?? "";
+  const keep = Number(options["--keep"]);
+  if (!DEV_TAG.test(tag)) throw new Problem(`"${tag}" is not the tag of a development build, such as v1.3.0-dev.2: take it from dev-plan`);
+  if (!Number.isInteger(keep) || keep < 1) throw new Problem(`--keep ${options["--keep"]} must be a whole number, 1 or more`);
+  const { one, waiting, next } = ahead();
+  const version = tag.slice(1);
+  if (!version.startsWith(`${next}-`)) throw new Problem(`${tag} is not on the way to ${next}: take the tag from dev-plan`);
+  const extra = options["--notes"] === null ? "" : readFileSync(join(root, options["--notes"]), "utf8").trim();
+
+  const target = process.env.GITHUB_SHA || run("git", ["rev-parse", "HEAD"]).stdout.trim();
+  const { GITHUB_SERVER_URL: server, GITHUB_REPOSITORY: repository } = process.env;
+  const site = server && repository ? `${server}/${repository}` : null;
+  const short = `\`${target.slice(0, 7)}\``;
+  const changes = waiting.filter((change) => change.text).map(({ text }) => `- ${text.replace(/\n(?=.)/g, "\n  ")}`);
+  const notes = [
+    `A development build from ${site ? `[${short}](${site}/commit/${target})` : short}, on the way to version ${next}. ` +
+      `It may break what the last release did not: ${site ? `[the latest release](${site}/releases/latest)` : "the latest release"} is the one to use.`,
+    "### Not in a release yet",
+    changes.length ? changes.join("\n") : "Nothing that users would notice.",
+    extra,
+  ].filter(Boolean).join("\n\n");
+
+  const temporary = mkdtempSync(join(tmpdir(), "release-tools-"));
+  try {
+    const path = join(temporary, "notes.md");
+    writeFileSync(path, `${notes}\n`);
+    const made = run("gh", ["release", "create", tag, ...files, "--title", `${one.label} ${version}`, "--notes-file", path, "--target", target, "--prerelease", "--latest=false"]);
+    if (made.status !== 0) throw new Problem(`Could not make the development build ${tag}: ${made.stderr.trim()}`);
+    console.log(`${tag}: released. ${made.stdout.trim()}`);
+  } finally {
+    rmSync(temporary, { recursive: true, force: true });
+  }
+
+  // The older ones go, with their tags. One that will not go is only a warning: the build is out.
+  const listed = run("gh", ["release", "list", "--limit", "200", "--json", "tagName,createdAt"]);
+  if (listed.status !== 0) {
+    console.log(`::warning::Could not list the development builds, so none was deleted: ${listed.stderr.trim()}`);
+    return;
+  }
+  const number = (name) => name.match(DEV_TAG)[1].split(".").map(Number).concat(Number(name.match(DEV_TAG)[2]));
+  const newestFirst = (a, b) => b.createdAt.localeCompare(a.createdAt) || number(b.tagName).reduce((order, part, i) => order || part - number(a.tagName)[i], 0);
+  const old = JSON.parse(listed.stdout || "[]").filter((release) => DEV_TAG.test(release.tagName) && release.tagName !== tag).sort(newestFirst).slice(keep - 1);
+  for (const { tagName } of old) {
+    const gone = run("gh", ["release", "delete", tagName, "--cleanup-tag", "--yes"]);
+    console.log(gone.status === 0 ? `${tagName}: deleted.` : `::warning::Could not delete ${tagName}: ${gone.stderr.trim()}`);
+  }
+}
+
 /** What `changeset version` does, for the one package of a release.json. */
 function useChangesets() {
   const [{ name, version: current }] = packages();
@@ -231,8 +329,7 @@ function useChangesets() {
   const step = STEPS.findLast((one) => waiting.some((change) => change.step === one));
   if (step) {
     if (current.includes("-")) throw new Problem(`${current} is a pre-release: set the next version by hand`);
-    const [major, minor, patch] = current.split(".").map(Number);
-    const next = { major: `${major + 1}.0.0`, minor: `${major}.${minor + 1}.0`, patch: `${major}.${minor}.${patch + 1}` }[step];
+    const next = raise(current, step);
     const parts = STEPS.toReversed().flatMap((one) => {
       const items = waiting.filter((change) => change.step === one).map(({ text }) => `- ${text.replace(/\n(?=.)/g, "\n  ")}`);
       return items.length ? [`### ${one[0].toUpperCase()}${one.slice(1)} Changes`, ...items] : [];
@@ -286,11 +383,13 @@ try {
   else if (command === "sync") sync(args.includes("--check"));
   else if (command === "plan") plan();
   else if (command === "publish") publish(args);
+  else if (command === "dev-plan" && args.length === 0) devPlan();
+  else if (command === "dev") dev(args);
   else if (command === "notes" && args.length === 1) {
     const found = packages().map(({ dir }) => section(dir, args[0])).find((text) => text !== null);
     if (found === undefined) throw new Problem(`CHANGELOG.md has no section for ${args[0]}`);
     console.log(found);
-  } else throw new Problem("usage: release-tools version | check | sync [--check] | plan | notes <version> | publish [--tag <tag>] [file...]");
+  } else throw new Problem("usage: release-tools version | check | sync [--check] | plan | notes <version> | publish [--tag <tag>] [file...] | dev-plan | dev --tag <tag> [--keep <n>] [--notes <file>] [file...]");
 } catch (error) {
   if (!(error instanceof Problem)) throw error;
   console.error(error.message);

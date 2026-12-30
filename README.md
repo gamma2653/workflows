@@ -7,6 +7,7 @@ What my repositories share to test, version and release themselves:
 | [`changesets.yml`](.github/workflows/changesets.yml) | A workflow to call: keeps a version pull request open while [changesets](https://changesets.dev) are waiting, and says when a version needs a release |
 | [`versions.yml`](.github/workflows/versions.yml) | The same for [a repository without a `package.json`](#without-a-packagejson). Its parts are the actions [`version`](version/action.yml) and [`check`](check/action.yml) |
 | [`publish`](publish/action.yml) | An action: makes that GitHub release, with notes from `CHANGELOG.md` and files attached |
+| [`dev-version`](dev-version/action.yml) and [`dev`](dev/action.yml) | Two actions: [a numbered pre-release](#development-builds) of every commit on the default branch |
 | [`release-tools`](bin/release-tools.mjs) | The command behind them all. Keeps the version in other files (`pyproject.toml`, a module manifest) in step with `package.json` |
 | [`scripts/ci.ps1`](scripts/ci.ps1) | Runs a repository's CI on your own computer and signs the commit when it passes |
 
@@ -105,7 +106,37 @@ Changesets are written by hand: any file name ending in `.md` in `.changeset`, e
 What changed, for the people who use it.
 ```
 
-It is for one package with plain versions: no workspaces and no pre-releases. Those need Changesets itself.
+It is for one package with plain versions: no workspaces and no pre-release versions. Those need Changesets itself.
+
+## Development builds
+
+What is on the default branch, to download between two versions. Each is a pre-release, numbered within
+the version it is on the way to: `v1.3.0-dev.1`, `v1.3.0-dev.2`. That version is the one the waiting
+changesets would make, or the next patch when none wait; their texts are the notes. The newest ten stay,
+and the latest release stays the last version. For one package, with a `package.json` or a `release.json`.
+
+A job beside `version` in `release.yml`:
+
+```yaml
+  dev:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - id: dev
+        uses: gamma2653/workflows/dev-version@v1
+      - if: steps.dev.outputs.build == 'true'
+        run: ./build.sh "${{ steps.dev.outputs.version }}"
+      - if: steps.dev.outputs.build == 'true'
+        uses: gamma2653/workflows/dev@v1
+        with:
+          tag: ${{ steps.dev.outputs.tag }}
+          files: dist/*.zip
+```
+
+`build` is false on the commit that raised the version: that one is the version itself, and gets its
+release. `keep` changes how many stay, and `notes` names a file to add below the notes.
 
 ## A release
 

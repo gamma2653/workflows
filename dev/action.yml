@@ -1,0 +1,38 @@
+name: Publish a development build
+description: Makes a pre-release of this commit with files attached and the waiting changesets as its notes, and deletes the oldest development builds. Needs a checkout and contents write.
+inputs:
+  tag:
+    description: The tag, as the dev-version action gives it
+    required: true
+  files:
+    description: The files to attach, one path or glob a line
+    default: ""
+  keep:
+    description: How many development builds stay, this one included
+    default: "10"
+  notes:
+    description: A file whose text goes below the notes, such as how to install
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ inputs.tag }}
+        FILES: ${{ inputs.files }}
+        KEEP: ${{ inputs.keep }}
+        NOTES: ${{ inputs.notes }}
+        TOOLS: ${{ github.action_path }}/../bin/release-tools.mjs
+      run: |
+        shopt -s failglob
+        files=()
+        while IFS= read -r line; do
+          line="${line%$'\r'}"
+          [ -z "$line" ] && continue
+          IFS= matched=($line)
+          files+=("${matched[@]}")
+        done <<< "$FILES"
+        notes=()
+        [ -n "$NOTES" ] && notes=(--notes "$NOTES")
+        node "$TOOLS" dev --tag "$TAG" --keep "$KEEP" "${notes[@]}" "${files[@]}"

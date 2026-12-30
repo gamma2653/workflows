@@ -1,0 +1,21 @@
+name: The next development build
+description: Says what the next development build is called, such as 1.3.0-dev.2, numbered within the version the waiting changesets make. Needs a checkout.
+outputs:
+  build:
+    description: '"true" unless this commit is a version waiting for its own release'
+    value: ${{ steps.plan.outputs.build }}
+  version:
+    description: The version of the build, for the names of its files
+    value: ${{ steps.plan.outputs.version }}
+  tag:
+    description: Its tag, for the dev action
+    value: ${{ steps.plan.outputs.tag }}
+runs:
+  using: composite
+  steps:
+    - id: plan
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TOOLS: ${{ github.action_path }}/../bin/release-tools.mjs
+      run: node "$TOOLS" dev-plan
