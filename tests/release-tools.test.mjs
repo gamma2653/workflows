@@ -239,3 +239,70 @@ test("check finds a version that is out of step", (t) => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /not in step with release\.json:\n {2}v\.lua has 0\.3\.3, not 0\.3\.4/);
 });
+
+const CREATE = (tag, title, notes, ...files) => ["gh", "release", "create", tag, ...files, "--title", title, "--notes-file", notes, "--target", "abc123", "--prerelease", "--latest=false"];
+const LIST = ["gh", "release", "list", "--limit", "200", "--json", "tagName,createdAt"];
+
+for (const [name, files, fake, planned] of [
+  ["a development build is numbered within the version the changesets make", { ".changeset/a.md": change("minor", "A."), ".changeset/b.md": change("patch", "B.") }, { releases: ["v0.3.4"], tags: ["v0.4.0-dev.1", "v0.4.0-dev.12", "v0.3.5-dev.40"] }, "0.4.0-dev.13"],
+  ["the first one is 1", { ".changeset/a.md": change("patch", "A.") }, {}, "0.3.5-dev.1"],
+  ["with nothing waiting it is on the way to the next patch", {}, { releases: ["v0.3.4"] }, "0.3.5-dev.1"],
+  ["a version the changelog does not have was never to be released", {}, {}, "0.3.5-dev.1"],
+  ["the commit of a version that waits for its release gets none", { "CHANGELOG.md": "# My Mod\n\n## 0.3.4\n\n- A.\n" }, {}, null],
+]) {
+  test(name, (t) => {
+    const p = project(t, standalone(files), fake);
+    const result = p.run("dev-plan");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(p.read("output"), planned ? `build=true\nversion=${planned}\ntag=v${planned}\n` : "build=false\nversion=\ntag=\n");
+  });
+}
+
+test("dev makes the pre-release with what waits in it, and deletes the oldest", (t) => {
+  const listed = [
+    { tagName: "v0.4.0-dev.2", createdAt: "2026-03-02T00:00:00Z" },
+    { tagName: "v0.3.4", createdAt: "2026-01-01T00:00:00Z" },
+    { tagName: "v0.4.0-dev.1", createdAt: "2026-03-01T00:00:00Z" },
+    { tagName: "v0.3.4-dev.9", createdAt: "2026-02-01T00:00:00Z" },
+    { tagName: "v0.4.0-dev.3", createdAt: "2026-03-03T00:00:00Z" },
+    { tagName: "nightly", createdAt: "2026-01-01T00:00:00Z" },
+  ];
+  const p = project(t, standalone({ ".changeset/a.md": change("minor", "New site:\n\n- it scrolls"), ".changeset/c.md": "---\n---\n", "more.md": "### Install\n\nUnzip it.\n" }), { listed });
+  const result = p.run("dev", "--tag", "v0.4.0-dev.3", "--keep", "2", "--notes", "more.md", "a.zip");
+  assert.equal(result.status, 0, result.stderr);
+  const notes = "A development build from `abc123`, on the way to version 0.4.0. It may break what the last release did not: the latest release is the one to use.\n\n### Not in a release yet\n\n- New site:\n\n  - it scrolls\n\n### Install\n\nUnzip it.\n";
+  assert.deepEqual(p.calls(), [
+    CREATE("v0.4.0-dev.3", "My Mod 0.4.0-dev.3", notes, "a.zip"),
+    LIST,
+    ["gh", "release", "delete", "v0.4.0-dev.1", "--cleanup-tag", "--yes"],
+    ["gh", "release", "delete", "v0.3.4-dev.9", "--cleanup-tag", "--yes"],
+  ]);
+  // Nothing was used up: the changesets wait for the version.
+  assert.deepEqual(readdirSync(join(p.root, ".changeset")).sort(), ["README.md", "a.md", "c.md"]);
+});
+
+test("dev keeps ten, and says so when nothing waits", (t) => {
+  const listed = Array.from({ length: 12 }, (_, i) => ({ tagName: `v0.3.5-dev.${i + 1}`, createdAt: "2026-03-01T00:00:00Z" }));
+  const p = project(t, standalone({}), { listed });
+  assert.equal(p.run("dev", "--tag", "v0.3.5-dev.12").status, 0);
+  const [created, , ...deleted] = p.calls();
+  assert.match(created[created.indexOf("--notes-file") + 1], /### Not in a release yet\n\nNothing that users would notice\.\n$/);
+  assert.deepEqual(deleted.map((call) => call[3]), ["v0.3.5-dev.2", "v0.3.5-dev.1"]);
+});
+
+test("dev takes only a tag that dev-plan could have given", (t) => {
+  for (const [args, why] of [
+    [["--tag", "v0.3.4"], /not the tag of a development build/],
+    [[], /not the tag of a development build/],
+    [["--tag", "v0.9.0-dev.1"], /not on the way to 0\.3\.5/],
+    [["--tag", "v0.3.5-dev.1", "--keep", "0"], /--keep 0 must be/],
+  ]) {
+    const p = project(t, standalone({}));
+    const result = p.run("dev", ...args);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, why);
+    assert.deepEqual(p.calls(), []);
+  }
+  const workspaces = project(t, { "package.json": json({ name: "all", private: true, workspaces: ["packages/*"] }), "packages/a/package.json": json({ name: "a", version: "1.0.0" }) });
+  assert.match(workspaces.run("dev-plan").stderr, /not for workspaces/);
+});
