@@ -281,6 +281,16 @@ test("dev makes the pre-release with what waits in it, and deletes the oldest", 
   assert.deepEqual(readdirSync(join(p.root, ".changeset")).sort(), ["README.md", "a.md", "c.md"]);
 });
 
+test("a changeset that is a list keeps its items, without a dash before the first", (t) => {
+  const list = "- Cars drive in.\n  They park.\n- The site is higher.\n\n- One more:\n  - inside";
+  const p = project(t, standalone({ ".changeset/a.md": change("minor", list), ".changeset/b.md": change("minor", "- Starts as one.\n\nBut goes on.") }));
+  assert.equal(p.run("dev", "--tag", "v0.4.0-dev.1").status, 0);
+  const wanted = `${list}\n- - Starts as one.\n\n  But goes on.\n`;
+  assert.ok(p.calls()[0][7].endsWith(`### Not in a release yet\n\n${wanted}`), p.calls()[0][7]);
+  assert.equal(p.run("version").status, 0);
+  assert.equal(p.read("CHANGELOG.md"), `# my-mod\n\n## 0.4.0\n\n### Minor Changes\n\n${list}\n\n- - Starts as one.\n\n  But goes on.\n`);
+});
+
 test("dev keeps ten, and says so when nothing waits", (t) => {
   const listed = Array.from({ length: 12 }, (_, i) => ({ tagName: `v0.3.5-dev.${i + 1}`, createdAt: "2026-03-01T00:00:00Z" }));
   const p = project(t, standalone({}), { listed });

@@ -231,6 +231,16 @@ function changesets(name) {
   });
 }
 
+/**
+ * A changeset's text as an item of a list. One that is a list already stays as it is, and its items
+ * stand beside the others: Changesets itself would put a second dash before the first of them.
+ */
+function asItem(text) {
+  const blocks = text.split(/\n{2,}/);
+  const isList = blocks.every((block) => /^[-*] /.test(block) || /^\s/.test(block));
+  return isList ? text : `- ${text.replace(/\n(?=.)/g, "\n  ")}`;
+}
+
 function raise(current, step) {
   const [major, minor, patch] = current.split(".").map(Number);
   return { major: `${major + 1}.0.0`, minor: `${major}.${minor + 1}.0`, patch: `${major}.${minor}.${patch + 1}` }[step];
@@ -287,7 +297,7 @@ function dev(args) {
   const { GITHUB_SERVER_URL: server, GITHUB_REPOSITORY: repository } = process.env;
   const site = server && repository ? `${server}/${repository}` : null;
   const short = `\`${target.slice(0, 7)}\``;
-  const changes = waiting.filter((change) => change.text).map(({ text }) => `- ${text.replace(/\n(?=.)/g, "\n  ")}`);
+  const changes = waiting.filter((change) => change.text).map(({ text }) => asItem(text));
   const notes = [
     `A development build from ${site ? `[${short}](${site}/commit/${target})` : short}, on the way to version ${next}. ` +
       `It may break what the last release did not: ${site ? `[the latest release](${site}/releases/latest)` : "the latest release"} is the one to use.`,
@@ -331,7 +341,7 @@ function useChangesets() {
     if (current.includes("-")) throw new Problem(`${current} is a pre-release: set the next version by hand`);
     const next = raise(current, step);
     const parts = STEPS.toReversed().flatMap((one) => {
-      const items = waiting.filter((change) => change.step === one).map(({ text }) => `- ${text.replace(/\n(?=.)/g, "\n  ")}`);
+      const items = waiting.filter((change) => change.step === one).map(({ text }) => asItem(text));
       return items.length ? [`### ${one[0].toUpperCase()}${one.slice(1)} Changes`, ...items] : [];
     });
 
